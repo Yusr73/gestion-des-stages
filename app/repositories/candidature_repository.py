@@ -25,6 +25,12 @@
                 "offre": "Stage cybers\u00e9curit\u00e9",
                 "statut": "En cours"
             },
+            5: {
+                "id": 5,
+                "etudiant": "Etudiant 5",
+                "offre": "Stage informatique",
+                "statut": "En cours"
+            },
         }
 
     def get_by_id(self, candidature_id: int):

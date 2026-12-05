@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException
+﻿from fastapi import APIRouter, HTTPException
 
 from app.services.candidature_service import CandidatureService
 
@@ -23,6 +23,22 @@ def consulter_candidature(candidature_id: int):
 def accepter_candidature(candidature_id: int):
     try:
         candidature = candidature_service.accepter_candidature(candidature_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error))
+
+    if candidature is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Candidature introuvable"
+        )
+
+    return candidature
+
+
+@router.post("/{candidature_id}/refuser")
+def refuser_candidature(candidature_id: int):
+    try:
+        candidature = candidature_service.refuser_candidature(candidature_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error))
 

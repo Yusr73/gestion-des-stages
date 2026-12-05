@@ -70,3 +70,23 @@ def test_accepter_rejected_candidature():
 
 def test_accepter_unknown_candidature():
     assert client.post("/candidatures/999/accepter").status_code == 404
+
+
+def test_refuser_candidature_and_notify_student():
+    response = client.post("/candidatures/5/refuser")
+
+    assert response.status_code == 200
+    assert response.json()["statut"] == "Refus\u00e9e"
+    assert candidature_service.notification_service.notifications[-1]["etudiant"] == "Etudiant 5"
+
+
+def test_refuser_already_accepted_candidature():
+    assert client.post("/candidatures/2/refuser").status_code == 409
+
+
+def test_refuser_already_rejected_candidature():
+    assert client.post("/candidatures/3/refuser").status_code == 409
+
+
+def test_refuser_unknown_candidature():
+    assert client.post("/candidatures/999/refuser").status_code == 404
