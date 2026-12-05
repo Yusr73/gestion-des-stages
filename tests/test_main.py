@@ -1,8 +1,9 @@
-ï»¿from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services.health_service import HealthService
 from app.repositories.health_repository import HealthRepository
+from app.routes.candidatures import candidature_service
 
 client = TestClient(app)
 
@@ -22,37 +23,50 @@ def test_health_check():
 
 
 def test_health_service():
-    service = HealthService()
-    assert service.check_health() == {"status": "ok"}
+    assert HealthService().check_health() == {"status": "ok"}
 
 
 def test_health_repository():
-    repository = HealthRepository()
-    assert repository.get_status() == {"status": "ok"}
+    assert HealthRepository().get_status() == {"status": "ok"}
 
 
 def test_consulter_candidature_changes_status():
     response = client.get("/candidatures/1")
-
     assert response.status_code == 200
     assert response.json()["statut"] == "En cours"
 
 
 def test_consulter_accepted_candidature_keeps_status():
     response = client.get("/candidatures/2")
-
     assert response.status_code == 200
-    assert response.json()["statut"] == "AcceptÃ©e"
+    assert response.json()["statut"] == "Acceptée"
 
 
 def test_consulter_rejected_candidature_keeps_status():
     response = client.get("/candidatures/3")
-
     assert response.status_code == 200
-    assert response.json()["statut"] == "RefusÃ©e"
+    assert response.json()["statut"] == "Refusée"
 
 
 def test_consulter_unknown_candidature():
-    response = client.get("/candidatures/999")
+    assert client.get("/candidatures/999").status_code == 404
 
-    assert response.status_code == 404
+
+def test_accepter_candidature_and_notify_student():
+    response = client.post("/candidatures/4/accepter")
+
+    assert response.status_code == 200
+    assert response.json()["statut"] == "Acceptée"
+    assert candidature_service.notification_service.notifications[-1]["etudiant"] == "Etudiant 4"
+
+
+def test_accepter_already_decided_candidature():
+    assert client.post("/candidatures/2/accepter").status_code == 409
+
+
+def test_accepter_rejected_candidature():
+    assert client.post("/candidatures/3/accepter").status_code == 409
+
+
+def test_accepter_unknown_candidature():
+    assert client.post("/candidatures/999/accepter").status_code == 404

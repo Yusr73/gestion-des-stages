@@ -1,9 +1,10 @@
-ï»¿class CandidatureRepository:
+class CandidatureRepository:
     def __init__(self):
         self.candidatures = {
-            1: {"id": 1, "etudiant": "Etudiant 1", "offre": "Stage dÃ©veloppeur", "statut": "DÃ©posÃ©e"},
-            2: {"id": 2, "etudiant": "Etudiant 2", "offre": "Stage rÃ©seau", "statut": "AcceptÃ©e"},
-            3: {"id": 3, "etudiant": "Etudiant 3", "offre": "Stage logiciel", "statut": "RefusÃ©e"},
+            1: {"id": 1, "etudiant": "Etudiant 1", "offre": "Stage développeur", "statut": "Déposée"},
+            2: {"id": 2, "etudiant": "Etudiant 2", "offre": "Stage réseau", "statut": "Acceptée"},
+            3: {"id": 3, "etudiant": "Etudiant 3", "offre": "Stage logiciel", "statut": "Refusée"},
+            4: {"id": 4, "etudiant": "Etudiant 4", "offre": "Stage cybersécurité", "statut": "En cours"},
         }
 
     def get_by_id(self, candidature_id: int):
