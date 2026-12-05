@@ -1,0 +1,112 @@
+﻿<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gestion des stages | Espace RH</title>
+    <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+    <aside class="sidebar">
+        <div class="brand">
+            <div class="brand-icon">G</div>
+            <div>
+                <h2>StageFlow</h2>
+                <span>Gestion des stages</span>
+            </div>
+        </div>
+
+        <div class="menu-label">MENU PRINCIPAL</div>
+        <a class="nav-link active" href="#">
+            <span>▦</span> Candidatures
+        </a>
+
+        <div class="sidebar-bottom">
+            <div class="profile-avatar">RH</div>
+            <div class="profile-info">
+                <strong>Responsable RH</strong>
+                <span>Administrateur</span>
+            </div>
+        </div>
+    </aside>
+
+    <main class="main-content">
+        <header class="topbar">
+            <div>
+                <span class="breadcrumb">Espace RH / Candidatures</span>
+                <h1>Gestion des candidatures</h1>
+            </div>
+            <div class="topbar-right">
+                <span class="role-badge">● Espace RH</span>
+                <div class="top-avatar">RH</div>
+            </div>
+        </header>
+
+        <section class="welcome">
+            <div>
+                <h2>Bonjour, Responsable RH 👋</h2>
+                <p>Consultez les candidatures et prenez vos décisions.</p>
+            </div>
+            <div class="welcome-icon">📋</div>
+        </section>
+
+        <section class="stats-grid">
+            <article class="stat-card">
+                <div class="stat-icon purple">▤</div>
+                <span>Total candidatures</span>
+                <strong id="total-count">0</strong>
+            </article>
+            <article class="stat-card">
+                <div class="stat-icon orange">◷</div>
+                <span>En cours</span>
+                <strong id="pending-count">0</strong>
+            </article>
+            <article class="stat-card">
+                <div class="stat-icon green">✓</div>
+                <span>Acceptées</span>
+                <strong id="accepted-count">0</strong>
+            </article>
+            <article class="stat-card">
+                <div class="stat-icon red">✕</div>
+                <span>Refusées</span>
+                <strong id="rejected-count">0</strong>
+            </article>
+        </section>
+
+        <section class="applications-panel">
+            <div class="panel-heading">
+                <div>
+                    <h2>Liste des candidatures</h2>
+                    <p>Consultez et gérez les demandes de stage.</p>
+                </div>
+                <button class="refresh-button" id="refresh-button">↻ Actualiser</button>
+            </div>
+
+            <div id="message" class="message hidden"></div>
+
+            <div class="table-wrapper">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>ÉTUDIANT</th>
+                            <th>OFFRE DE STAGE</th>
+                            <th>STATUT</th>
+                            <th>ACTIONS</th>
+                        </tr>
+                    </thead>
+                    <tbody id="applications-body">
+                        <tr>
+                            <td colspan="4" class="loading">Chargement des candidatures...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <footer>© 2026 StageFlow — Gestion des stages</footer>
+    </main>
+
+    <script src="js/api.js"></script>
+    <script src="js/app.js"></script>
+</body>
+</html>
