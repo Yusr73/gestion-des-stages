@@ -1,4 +1,4 @@
-from fastapi.testclient import TestClient
+ï»¿from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services.health_service import HealthService
@@ -39,13 +39,13 @@ def test_consulter_candidature_changes_status():
 def test_consulter_accepted_candidature_keeps_status():
     response = client.get("/candidatures/2")
     assert response.status_code == 200
-    assert response.json()["statut"] == "Acceptée"
+    assert response.json()["statut"] == "Accept\u00e9e"
 
 
 def test_consulter_rejected_candidature_keeps_status():
     response = client.get("/candidatures/3")
     assert response.status_code == 200
-    assert response.json()["statut"] == "Refusée"
+    assert response.json()["statut"] == "Refus\u00e9e"
 
 
 def test_consulter_unknown_candidature():
@@ -56,7 +56,7 @@ def test_accepter_candidature_and_notify_student():
     response = client.post("/candidatures/4/accepter")
 
     assert response.status_code == 200
-    assert response.json()["statut"] == "Acceptée"
+    assert response.json()["statut"] == "Accept\u00e9e"
     assert candidature_service.notification_service.notifications[-1]["etudiant"] == "Etudiant 4"
 
 

@@ -1,4 +1,4 @@
-from app.repositories.candidature_repository import CandidatureRepository
+ï»¿from app.repositories.candidature_repository import CandidatureRepository
 from app.services.notification_service import NotificationService
 
 
@@ -13,7 +13,7 @@ class CandidatureService:
         if candidature is None:
             return None
 
-        if candidature["statut"] == "Déposée":
+        if candidature["statut"] == "D\u00e9pos\u00e9e":
             candidature = self.repository.update_status(
                 candidature_id, "En cours"
             )
@@ -27,10 +27,12 @@ class CandidatureService:
             return None
 
         if candidature["statut"] != "En cours":
-            raise ValueError("Seules les candidatures en cours peuvent être acceptées")
+            raise ValueError(
+                "Seules les candidatures en cours peuvent \u00eatre accept\u00e9es"
+            )
 
         candidature = self.repository.update_status(
-            candidature_id, "Acceptée"
+            candidature_id, "Accept\u00e9e"
         )
 
         self.notification_service.notifier_acceptation(candidature)
