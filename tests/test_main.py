@@ -90,3 +90,49 @@ def test_refuser_already_rejected_candidature():
 
 def test_refuser_unknown_candidature():
     assert client.post("/candidatures/999/refuser").status_code == 404
+
+from app.services.notification_service import NotificationService
+
+
+def test_notification_retries_and_succeeds(monkeypatch):
+    service = NotificationService()
+    attempts = []
+
+    def fake_send_email(recipient, message):
+        attempts.append(recipient)
+        if len(attempts) < 2:
+            raise RuntimeError("Temporary SMTP error")
+
+    monkeypatch.setattr(service, "_send_email", fake_send_email)
+
+    result = service.notifier_acceptation({
+        "id": 10,
+        "etudiant": "Etudiant test",
+        "email": "test@example.com"
+    })
+
+    assert len(attempts) == 2
+    assert result["tentatives"] == 2
+    assert result["statut_envoi"] == "Envoyee"
+
+
+def test_notification_stops_after_three_failures(monkeypatch):
+    service = NotificationService()
+    attempts = []
+
+    def fake_send_email(recipient, message):
+        attempts.append(recipient)
+        raise RuntimeError("SMTP unavailable")
+
+    monkeypatch.setattr(service, "_send_email", fake_send_email)
+
+    result = service.notifier_refus({
+        "id": 11,
+        "etudiant": "Etudiant test",
+        "email": "test@example.com"
+    })
+
+    assert len(attempts) == 3
+    assert result["tentatives"] == 3
+    assert result["statut_envoi"] == "Echec"
+    assert result["erreur"] == "SMTP unavailable"
