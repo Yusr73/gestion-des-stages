@@ -1,6 +1,7 @@
 ﻿from fastapi import FastAPI
 
 from app.routes.general import router as general_router
+from app.routes.candidatures import router as candidatures_router
 
 app = FastAPI(
     title="Gestion des stages",
@@ -9,3 +10,4 @@ app = FastAPI(
 )
 
 app.include_router(general_router)
+app.include_router(candidatures_router)
