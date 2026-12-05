@@ -1,6 +1,8 @@
+﻿from fastapi.testclient import TestClient
 
-from fastapi.testclient import TestClient
 from app.main import app
+from app.services.health_service import HealthService
+from app.repositories.health_repository import HealthRepository
 
 client = TestClient(app)
 
@@ -19,3 +21,15 @@ def test_health_check():
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_health_service():
+    service = HealthService()
+
+    assert service.check_health() == {"status": "ok"}
+
+
+def test_health_repository():
+    repository = HealthRepository()
+
+    assert repository.get_status() == {"status": "ok"}

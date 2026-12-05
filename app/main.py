@@ -1,5 +1,6 @@
+﻿from fastapi import FastAPI
 
-from fastapi import FastAPI
+from app.routes.general import router as general_router
 
 app = FastAPI(
     title="Gestion des stages",
@@ -7,16 +8,4 @@ app = FastAPI(
     version="1.0.0"
 )
 
-
-@app.get("/")
-def home():
-    return {
-        "message": "Bienvenue sur l'API Gestion des stages"
-    }
-
-
-@app.get("/health")
-def health_check():
-    return {
-        "status": "ok"
-    }
+app.include_router(general_router)
