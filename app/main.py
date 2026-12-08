@@ -7,6 +7,7 @@ from app.routes.general import router as general_router
 from app.routes.auth import router as auth_router
 from app.routes.offres import router as offres_router
 from app.routes.candidatures import router as candidatures_router
+from app.routes.journal import router as journal_router
 
 app = FastAPI(
     title="Gestion des stages",
@@ -30,6 +31,7 @@ app.include_router(general_router)
 app.include_router(auth_router)
 app.include_router(offres_router)
 app.include_router(candidatures_router)
+app.include_router(journal_router)
 
 
 @app.exception_handler(AppError)

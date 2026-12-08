@@ -36,6 +36,17 @@ CREATE TABLE IF NOT EXISTS fichiers (
     cv BLOB NOT NULL,
     lettre BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS stage_encadrants (
+    candidature_id INTEGER PRIMARY KEY,
+    encadrant_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS journal_entrees (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    candidature_id INTEGER NOT NULL,
+    etudiant_id INTEGER NOT NULL,
+    date_entree TEXT NOT NULL,
+    contenu TEXT NOT NULL
+);
 """
 
 
