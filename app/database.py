@@ -40,6 +40,20 @@ CREATE TABLE IF NOT EXISTS stage_encadrants (
     candidature_id INTEGER PRIMARY KEY,
     encadrant_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rapports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    candidature_id INTEGER NOT NULL,
+    etudiant_id INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    nom_fichier TEXT NOT NULL,
+    statut TEXT NOT NULL,
+    date_depot TEXT NOT NULL,
+    UNIQUE (candidature_id, version)
+);
+CREATE TABLE IF NOT EXISTS rapport_fichiers (
+    rapport_id INTEGER PRIMARY KEY,
+    contenu BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS journal_entrees (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     candidature_id INTEGER NOT NULL,
