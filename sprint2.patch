@@ -1,0 +1,1819 @@
+diff --git a/.env.example b/.env.example
+index a05f77f..fa94b1c 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,5 +1,10 @@
+-﻿SMTP_HOST=smtp.gmail.com
++SMTP_HOST=smtp.gmail.com
+ SMTP_PORT=587
+ SMTP_USERNAME=your_email@gmail.com
+ SMTP_PASSWORD=your_app_password
+ SMTP_SENDER=your_email@gmail.com
++
++APP_SECRET=change_me
++RH_EMAIL=rh@example.com
++RH_PASSWORD=change_me
++DATABASE_PATH=stages.db
+diff --git a/.gitignore b/.gitignore
+index 2e03e89..1db3e22 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -3,3 +3,5 @@ __pycache__/
+ .pytest_cache/
+ *.py[cod]
+ .env
++
++*.db
+diff --git a/README.md b/README.md
+index a24d0ca..6203965 100644
+--- a/README.md
++++ b/README.md
+@@ -19,4 +19,32 @@ API REST de gestion des stages et des candidatures.
+ ## Installation
+ ```bash
+ python -m venv .venv
+-pip install -r requirements.txt
+\ No newline at end of file
++pip install -r requirements.txt
++
++## Configuration
++Copiez `.env.example` vers `.env` puis renseignez au minimum :
++- `APP_SECRET` : clé de signature des jetons
++- `RH_EMAIL` / `RH_PASSWORD` : compte RH créé au démarrage de l'API (une seule fois)
++- `DATABASE_PATH` (optionnel) : fichier SQLite, `stages.db` par défaut. Les données sont conservées entre les redémarrages
++- `SMTP_*` : envoi des e-mails de décision (Sprint 1)
++
++## Lancer le projet
++```bash
++uvicorn app.main:app --reload          # API sur http://127.0.0.1:8000 (docs : /docs)
++python -m http.server 5500 --directory frontend   # interface RH sur http://localhost:5500
++python -m pytest -v                    # tests
++```
++- **Espace RH** : http://localhost:5500/index.html — connexion avec `RH_EMAIL` / `RH_PASSWORD`
++- **Espace étudiant** : http://localhost:5500/etudiant.html — création de compte libre, consultation des offres, dépôt de candidature (CV PDF + lettre) et suivi du statut
++
++## Endpoints (Sprint 2)
++| Endpoint | Rôle | Story |
++|---|---|---|
++| `POST /auth/register`, `POST /auth/login` | public | US02 |
++| `POST /offres` | RH | US03 |
++| `GET /offres` (offres ouvertes) | connecté | US04 |
++| `POST /candidatures` (`offre_id`, `cv` PDF ≤ 5 Mo, `lettre`) | ETUDIANT | US05 |
++| `GET /candidatures/me`, `GET /candidatures/{id}/statut` | ETUDIANT | US10 |
++| `GET /candidatures`, `GET /candidatures/{id}`, `POST /candidatures/{id}/accepter\|refuser` | RH | Sprint 1 |
++
++Les requêtes protégées doivent envoyer l'en-tête `Authorization: Bearer <jeton>`.
+diff --git a/app/database.py b/app/database.py
+new file mode 100644
+index 0000000..b317237
+--- /dev/null
++++ b/app/database.py
+@@ -0,0 +1,78 @@
++"""Accès SQLite (bibliothèque standard) : les données survivent aux redémarrages."""
++import os
++import sqlite3
++
++from dotenv import load_dotenv
++
++load_dotenv()
++
++SCHEMA = """
++CREATE TABLE IF NOT EXISTS users (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    email TEXT NOT NULL UNIQUE,
++    password_hash TEXT NOT NULL,
++    role TEXT NOT NULL
++);
++CREATE TABLE IF NOT EXISTS offres (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    titre TEXT NOT NULL,
++    description TEXT NOT NULL,
++    entreprise TEXT NOT NULL,
++    date_limite TEXT NOT NULL,
++    auteur_id INTEGER NOT NULL
++);
++CREATE TABLE IF NOT EXISTS candidatures (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    etudiant TEXT NOT NULL,
++    etudiant_id INTEGER,
++    offre TEXT NOT NULL,
++    offre_id INTEGER,
++    statut TEXT NOT NULL,
++    cv TEXT,
++    lettre TEXT
++);
++CREATE TABLE IF NOT EXISTS fichiers (
++    candidature_id INTEGER PRIMARY KEY,
++    cv BLOB NOT NULL,
++    lettre BLOB NOT NULL
++);
++"""
++
++
++def get_connection() -> sqlite3.Connection:
++    """Nouvelle connexion à chaque appel (sûr avec les threads de FastAPI)."""
++    conn = sqlite3.connect(os.getenv("DATABASE_PATH", "stages.db"))
++    conn.row_factory = sqlite3.Row
++    return conn
++
++
++def init_db():
++    with get_connection() as conn:
++        conn.executescript(SCHEMA)
++
++
++def fetch_one(query: str, params: tuple = ()):
++    conn = get_connection()
++    try:
++        row = conn.execute(query, params).fetchone()
++        return dict(row) if row else None
++    finally:
++        conn.close()
++
++
++def fetch_all(query: str, params: tuple = ()) -> list[dict]:
++    conn = get_connection()
++    try:
++        return [dict(r) for r in conn.execute(query, params).fetchall()]
++    finally:
++        conn.close()
++
++
++def execute(query: str, params: tuple = ()) -> int:
++    """Exécute une écriture et retourne l'id de la ligne insérée."""
++    conn = get_connection()
++    try:
++        with conn:
++            return conn.execute(query, params).lastrowid
++    finally:
++        conn.close()
+diff --git a/app/dependencies.py b/app/dependencies.py
+new file mode 100644
+index 0000000..70e1482
+--- /dev/null
++++ b/app/dependencies.py
+@@ -0,0 +1,32 @@
++from fastapi import Depends, Header
++
++from app.exceptions import AppError
++from app.security import decode_token
++from app.services.auth_service import AuthService
++from app.services.offre_service import OffreService
++
++# Services partagés entre les routes (un seul jeu de données en mémoire)
++auth_service = AuthService()
++offre_service = OffreService()
++
++
++def get_current_user(authorization: str | None = Header(default=None)) -> dict:
++    """401 si l'utilisateur n'est pas authentifié."""
++    if not authorization or not authorization.startswith("Bearer "):
++        raise AppError(401, "Authentification requise")
++    data = decode_token(authorization.removeprefix("Bearer ").strip())
++    user = auth_service.repository.get_by_id(data["sub"]) if data else None
++    if user is None:
++        raise AppError(401, "Jeton invalide ou expiré")
++    return user
++
++
++def require_role(*roles: str):
++    """403 si l'utilisateur authentifié n'a pas le rôle requis."""
++
++    def checker(user: dict = Depends(get_current_user)) -> dict:
++        if user["role"] not in roles:
++            raise AppError(403, "Droits insuffisants pour cette action")
++        return user
++
++    return checker
+diff --git a/app/exceptions.py b/app/exceptions.py
+new file mode 100644
+index 0000000..439034d
+--- /dev/null
++++ b/app/exceptions.py
+@@ -0,0 +1,7 @@
++class AppError(Exception):
++    """Erreur métier convertie en réponse HTTP (voir app/main.py)."""
++
++    def __init__(self, status_code: int, detail: str):
++        super().__init__(detail)
++        self.status_code = status_code
++        self.detail = detail
+diff --git a/app/main.py b/app/main.py
+index f7d7b7c..34dbc20 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -1,7 +1,11 @@
+-﻿from fastapi import FastAPI
++from fastapi import FastAPI, Request
+ from fastapi.middleware.cors import CORSMiddleware
++from fastapi.responses import JSONResponse
+ 
++from app.exceptions import AppError
+ from app.routes.general import router as general_router
++from app.routes.auth import router as auth_router
++from app.routes.offres import router as offres_router
+ from app.routes.candidatures import router as candidatures_router
+ 
+ app = FastAPI(
+@@ -23,4 +27,11 @@ app.add_middleware(
+ )
+ 
+ app.include_router(general_router)
++app.include_router(auth_router)
++app.include_router(offres_router)
+ app.include_router(candidatures_router)
++
++
++@app.exception_handler(AppError)
++async def app_error_handler(request: Request, exc: AppError):
++    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+diff --git a/app/models/auth.py b/app/models/auth.py
+new file mode 100644
+index 0000000..ca0f51b
+--- /dev/null
++++ b/app/models/auth.py
+@@ -0,0 +1,17 @@
++from typing import Annotated
++
++from pydantic import BaseModel, StringConstraints
++
++NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
++
++ROLES = ("ETUDIANT", "RH", "ENCADRANT")
++
++
++class RegisterRequest(BaseModel):
++    email: NonEmpty
++    password: Annotated[str, StringConstraints(min_length=6)]
++
++
++class LoginRequest(BaseModel):
++    email: NonEmpty
++    password: NonEmpty
+diff --git a/app/models/offre.py b/app/models/offre.py
+new file mode 100644
+index 0000000..fb44955
+--- /dev/null
++++ b/app/models/offre.py
+@@ -0,0 +1,12 @@
++from datetime import date
++
++from pydantic import BaseModel
++
++from app.models.auth import NonEmpty
++
++
++class OffreCreate(BaseModel):
++    titre: NonEmpty
++    description: NonEmpty
++    entreprise: NonEmpty
++    date_limite: date
+diff --git a/app/repositories/candidature_repository.py b/app/repositories/candidature_repository.py
+index 0b1e6d4..0016177 100644
+--- a/app/repositories/candidature_repository.py
++++ b/app/repositories/candidature_repository.py
+@@ -1,21 +1,56 @@
+-﻿class CandidatureRepository:
++from app.database import execute, fetch_all, fetch_one, init_db
++
++SEED = [
++    ("Etudiant 1", "Stage développeur", "Déposée"),
++    ("Etudiant 2", "Stage réseau", "Acceptée"),
++    ("Etudiant 3", "Stage logiciel", "Refusée"),
++    ("Etudiant 4", "Stage cybersécurité", "En cours"),
++    ("Etudiant 5", "Stage informatique", "En cours"),
++]
++
++
++class CandidatureRepository:
+     def __init__(self):
+-        self.candidatures = {
+-            1: {"id": 1, "etudiant": "Etudiant 1", "offre": "Stage développeur", "statut": "Déposée"},
+-            2: {"id": 2, "etudiant": "Etudiant 2", "offre": "Stage réseau", "statut": "Acceptée"},
+-            3: {"id": 3, "etudiant": "Etudiant 3", "offre": "Stage logiciel", "statut": "Refusée"},
+-            4: {"id": 4, "etudiant": "Etudiant 4", "offre": "Stage cybersécurité", "statut": "En cours"},
+-            5: {"id": 5, "etudiant": "Etudiant 5", "offre": "Stage informatique", "statut": "En cours"},
+-        }
++        init_db()
++        # Données de démonstration du Sprint 1, insérées une seule fois
++        if fetch_one("SELECT id FROM candidatures LIMIT 1") is None:
++            for etudiant, offre, statut in SEED:
++                execute(
++                    "INSERT INTO candidatures (etudiant, offre, statut) VALUES (?, ?, ?)",
++                    (etudiant, offre, statut),
++                )
+ 
+     def get_all(self):
+-        return list(self.candidatures.values())
++        return fetch_all("SELECT * FROM candidatures ORDER BY id")
+ 
+     def get_by_id(self, candidature_id):
+-        return self.candidatures.get(candidature_id)
++        return fetch_one("SELECT * FROM candidatures WHERE id = ?", (candidature_id,))
+ 
+     def update_status(self, candidature_id, statut):
+-        candidature = self.candidatures.get(candidature_id)
+-        if candidature:
+-            candidature["statut"] = statut
+-        return candidature
++        execute("UPDATE candidatures SET statut = ? WHERE id = ?", (statut, candidature_id))
++        return self.get_by_id(candidature_id)
++
++    # --- Sprint 2 ---
++    def create(self, etudiant, offre, cv_nom, cv_contenu, lettre_nom, lettre_contenu):
++        candidature_id = execute(
++            "INSERT INTO candidatures (etudiant, etudiant_id, offre, offre_id, statut, cv, lettre) "
++            "VALUES (?, ?, ?, ?, 'Déposée', ?, ?)",
++            (etudiant["email"], etudiant["id"], offre["titre"], offre["id"], cv_nom, lettre_nom),
++        )
++        # Contenu des fichiers stocké à part pour ne pas être renvoyé par l'API
++        execute(
++            "INSERT INTO fichiers (candidature_id, cv, lettre) VALUES (?, ?, ?)",
++            (candidature_id, cv_contenu, lettre_contenu),
++        )
++        return self.get_by_id(candidature_id)
++
++    def find(self, etudiant_id, offre_id):
++        return fetch_one(
++            "SELECT * FROM candidatures WHERE etudiant_id = ? AND offre_id = ?",
++            (etudiant_id, offre_id),
++        )
++
++    def get_by_etudiant(self, etudiant_id):
++        return fetch_all(
++            "SELECT * FROM candidatures WHERE etudiant_id = ? ORDER BY id", (etudiant_id,)
++        )
+diff --git a/app/repositories/offre_repository.py b/app/repositories/offre_repository.py
+new file mode 100644
+index 0000000..a459b6b
+--- /dev/null
++++ b/app/repositories/offre_repository.py
+@@ -0,0 +1,32 @@
++from datetime import date
++
++from app.database import execute, fetch_all, fetch_one, init_db
++
++
++def _vers_offre(row):
++    if row is not None:
++        row["date_limite"] = date.fromisoformat(row["date_limite"])
++    return row
++
++
++class OffreRepository:
++    def __init__(self):
++        init_db()
++
++    def create(self, titre, description, entreprise, date_limite, auteur_id):
++        offre_id = execute(
++            "INSERT INTO offres (titre, description, entreprise, date_limite, auteur_id) "
++            "VALUES (?, ?, ?, ?, ?)",
++            (titre, description, entreprise, date_limite.isoformat(), auteur_id),
++        )
++        return self.get_by_id(offre_id)
++
++    def get_by_id(self, offre_id):
++        return _vers_offre(fetch_one("SELECT * FROM offres WHERE id = ?", (offre_id,)))
++
++    def get_open(self, today):
++        rows = fetch_all(
++            "SELECT * FROM offres WHERE date_limite >= ? ORDER BY date_limite, id",
++            (today.isoformat(),),
++        )
++        return [_vers_offre(r) for r in rows]
+diff --git a/app/repositories/user_repository.py b/app/repositories/user_repository.py
+new file mode 100644
+index 0000000..b68932f
+--- /dev/null
++++ b/app/repositories/user_repository.py
+@@ -0,0 +1,19 @@
++from app.database import execute, fetch_one, init_db
++
++
++class UserRepository:
++    def __init__(self):
++        init_db()
++
++    def create(self, email, password_hash, role):
++        user_id = execute(
++            "INSERT INTO users (email, password_hash, role) VALUES (?, ?, ?)",
++            (email, password_hash, role),
++        )
++        return self.get_by_id(user_id)
++
++    def get_by_id(self, user_id):
++        return fetch_one("SELECT * FROM users WHERE id = ?", (user_id,))
++
++    def get_by_email(self, email):
++        return fetch_one("SELECT * FROM users WHERE email = ?", (email,))
+diff --git a/app/routes/auth.py b/app/routes/auth.py
+new file mode 100644
+index 0000000..a5b2074
+--- /dev/null
++++ b/app/routes/auth.py
+@@ -0,0 +1,19 @@
++from fastapi import APIRouter
++
++from app.dependencies import auth_service
++from app.models.auth import LoginRequest, RegisterRequest
++
++router = APIRouter(prefix="/auth", tags=["Authentification"])
++
++
++@router.post("/register", status_code=201)
++def register(data: RegisterRequest):
++    """Inscription publique : uniquement des comptes étudiants."""
++    user = auth_service.create_user(data.email, data.password, "ETUDIANT")
++    return {"id": user["id"], "email": user["email"], "role": user["role"]}
++
++
++@router.post("/login")
++def login(data: LoginRequest):
++    token = auth_service.login(data.email, data.password)
++    return {"access_token": token, "token_type": "bearer"}
+diff --git a/app/routes/candidatures.py b/app/routes/candidatures.py
+index f849bce..b403d90 100644
+--- a/app/routes/candidatures.py
++++ b/app/routes/candidatures.py
+@@ -1,17 +1,52 @@
+-﻿from fastapi import APIRouter, HTTPException
++from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+ 
++from app.dependencies import offre_service, require_role
+ from app.services.candidature_service import CandidatureService
+ 
+ router = APIRouter(prefix="/candidatures", tags=["Candidatures"])
+-candidature_service = CandidatureService()
++candidature_service = CandidatureService(offre_repository=offre_service.repository)
+ 
++# Dépendances de rôle (US02)
++RH_ONLY = [Depends(require_role("RH"))]
+ 
+-@router.get("")
++
++# --- Sprint 2 : espace étudiant (déclaré avant "/{candidature_id}") ---
++@router.post("", status_code=201)
++async def postuler(
++    offre_id: int = Form(...),
++    cv: UploadFile = File(...),
++    lettre: UploadFile = File(...),
++    etudiant: dict = Depends(require_role("ETUDIANT")),
++):
++    return candidature_service.postuler(
++        etudiant,
++        offre_id,
++        cv.filename or "cv.pdf",
++        await cv.read(),
++        lettre.filename or "lettre",
++        await lettre.read(),
++    )
++
++
++@router.get("/me")
++def mes_candidatures(etudiant: dict = Depends(require_role("ETUDIANT"))):
++    return candidature_service.lister_mes_candidatures(etudiant)
++
++
++@router.get("/{candidature_id}/statut")
++def statut_candidature(
++    candidature_id: int, etudiant: dict = Depends(require_role("ETUDIANT"))
++):
++    return candidature_service.consulter_statut(etudiant, candidature_id)
++
++
++# --- Sprint 1 : espace RH (désormais protégé par rôle) ---
++@router.get("", dependencies=RH_ONLY)
+ def lister_candidatures():
+     return candidature_service.lister_candidatures()
+ 
+ 
+-@router.get("/{candidature_id}")
++@router.get("/{candidature_id}", dependencies=RH_ONLY)
+ def consulter_candidature(candidature_id: int):
+     candidature = candidature_service.consulter_candidature(candidature_id)
+     if candidature is None:
+@@ -19,7 +54,7 @@ def consulter_candidature(candidature_id: int):
+     return candidature
+ 
+ 
+-@router.post("/{candidature_id}/accepter")
++@router.post("/{candidature_id}/accepter", dependencies=RH_ONLY)
+ def accepter_candidature(candidature_id: int):
+     try:
+         candidature = candidature_service.accepter_candidature(candidature_id)
+@@ -30,7 +65,7 @@ def accepter_candidature(candidature_id: int):
+     return candidature
+ 
+ 
+-@router.post("/{candidature_id}/refuser")
++@router.post("/{candidature_id}/refuser", dependencies=RH_ONLY)
+ def refuser_candidature(candidature_id: int):
+     try:
+         candidature = candidature_service.refuser_candidature(candidature_id)
+diff --git a/app/routes/offres.py b/app/routes/offres.py
+new file mode 100644
+index 0000000..5e27cac
+--- /dev/null
++++ b/app/routes/offres.py
+@@ -0,0 +1,16 @@
++from fastapi import APIRouter, Depends
++
++from app.dependencies import get_current_user, offre_service, require_role
++from app.models.offre import OffreCreate
++
++router = APIRouter(prefix="/offres", tags=["Offres"])
++
++
++@router.post("", status_code=201)
++def publier_offre(data: OffreCreate, user: dict = Depends(require_role("RH"))):
++    return offre_service.publier_offre(user, **data.model_dump())
++
++
++@router.get("")
++def lister_offres(user: dict = Depends(get_current_user)):
++    return offre_service.lister_offres_ouvertes()
+diff --git a/app/security.py b/app/security.py
+new file mode 100644
+index 0000000..fbc6e8f
+--- /dev/null
++++ b/app/security.py
+@@ -0,0 +1,50 @@
++import base64
++import hashlib
++import hmac
++import json
++import os
++import time
++
++from dotenv import load_dotenv
++
++load_dotenv()  # APP_SECRET doit être lu avant la ligne ci-dessous
++
++SECRET = os.getenv("APP_SECRET", "dev-secret-change-me").encode()
++TOKEN_TTL = 3600  # secondes
++
++
++def hash_password(password: str) -> str:
++    salt = os.urandom(16)
++    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100_000)
++    return salt.hex() + "$" + digest.hex()
++
++
++def verify_password(password: str, stored: str) -> bool:
++    salt_hex, digest_hex = stored.split("$")
++    digest = hashlib.pbkdf2_hmac(
++        "sha256", password.encode(), bytes.fromhex(salt_hex), 100_000
++    )
++    return hmac.compare_digest(digest.hex(), digest_hex)
++
++
++def _sign(data: bytes) -> str:
++    return hmac.new(SECRET, data, hashlib.sha256).hexdigest()
++
++
++def create_token(user_id: int, role: str, ttl: int = TOKEN_TTL) -> str:
++    payload = json.dumps(
++        {"sub": user_id, "role": role, "exp": time.time() + ttl}
++    ).encode()
++    return base64.urlsafe_b64encode(payload).decode() + "." + _sign(payload)
++
++
++def decode_token(token: str):
++    try:
++        body, signature = token.split(".")
++        payload = base64.urlsafe_b64decode(body.encode())
++        if not hmac.compare_digest(_sign(payload), signature):
++            return None
++        data = json.loads(payload)
++        return data if data["exp"] >= time.time() else None
++    except Exception:
++        return None
+diff --git a/app/services/auth_service.py b/app/services/auth_service.py
+new file mode 100644
+index 0000000..34ffda2
+--- /dev/null
++++ b/app/services/auth_service.py
+@@ -0,0 +1,32 @@
++import os
++
++from dotenv import load_dotenv
++
++from app.exceptions import AppError
++from app.repositories.user_repository import UserRepository
++from app.security import create_token, hash_password, verify_password
++
++load_dotenv()
++
++
++class AuthService:
++    def __init__(self):
++        self.repository = UserRepository()
++        self._seed_rh()
++
++    def _seed_rh(self):
++        """Crée un compte RH au démarrage si RH_EMAIL / RH_PASSWORD sont définis."""
++        email, password = os.getenv("RH_EMAIL"), os.getenv("RH_PASSWORD")
++        if email and password and self.repository.get_by_email(email) is None:
++            self.create_user(email, password, "RH")
++
++    def create_user(self, email: str, password: str, role: str):
++        if self.repository.get_by_email(email):
++            raise AppError(409, "Un compte existe déjà avec cet e-mail")
++        return self.repository.create(email, hash_password(password), role)
++
++    def login(self, email: str, password: str) -> str:
++        user = self.repository.get_by_email(email)
++        if user is None or not verify_password(password, user["password_hash"]):
++            raise AppError(401, "Identifiants invalides")
++        return create_token(user["id"], user["role"])
+diff --git a/app/services/candidature_service.py b/app/services/candidature_service.py
+index 869c934..146b2f5 100644
+--- a/app/services/candidature_service.py
++++ b/app/services/candidature_service.py
+@@ -1,10 +1,17 @@
+-﻿from app.repositories.candidature_repository import CandidatureRepository
++from datetime import date
++
++from app.exceptions import AppError
++from app.repositories.candidature_repository import CandidatureRepository
++from app.repositories.offre_repository import OffreRepository
+ from app.services.notification_service import NotificationService
+ 
++MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 Mo
++
+ 
+ class CandidatureService:
+-    def __init__(self):
++    def __init__(self, offre_repository: OffreRepository | None = None):
+         self.repository = CandidatureRepository()
++        self.offre_repository = offre_repository or OffreRepository()
+         self.notification_service = NotificationService()
+ 
+     def lister_candidatures(self):
+@@ -37,3 +44,48 @@ class CandidatureService:
+         candidature = self.repository.update_status(candidature_id, "Refusée")
+         self.notification_service.notifier_refus(candidature)
+         return candidature
++
++    # ------------------------------------------------------------------
++    # Sprint 2 — US05 : dépôt d'une candidature
++    # ------------------------------------------------------------------
++    @staticmethod
++    def _verifier_taille(nom: str, contenu: bytes):
++        if len(contenu) == 0:
++            raise AppError(422, f"Le fichier {nom} est vide")
++        if len(contenu) > MAX_FILE_SIZE:
++            raise AppError(413, f"Le fichier {nom} dépasse 5 Mo")
++
++    def postuler(self, etudiant: dict, offre_id: int,
++                 cv_nom: str, cv_contenu: bytes,
++                 lettre_nom: str, lettre_contenu: bytes):
++        offre = self.offre_repository.get_by_id(offre_id)
++        if offre is None:
++            raise AppError(404, "Offre introuvable")
++        if offre["date_limite"] < date.today():
++            raise AppError(422, "La date limite de cette offre est dépassée")
++
++        self._verifier_taille("CV", cv_contenu)
++        if not cv_contenu.startswith(b"%PDF"):
++            raise AppError(415, "Le CV doit être au format PDF")
++        self._verifier_taille("lettre de motivation", lettre_contenu)
++
++        if self.repository.find(etudiant["id"], offre_id):
++            raise AppError(409, "Vous avez déjà postulé à cette offre")
++
++        return self.repository.create(
++            etudiant, offre, cv_nom, cv_contenu, lettre_nom, lettre_contenu
++        )
++
++    # ------------------------------------------------------------------
++    # Sprint 2 — US10 : suivi de l'état par l'étudiant
++    # ------------------------------------------------------------------
++    def lister_mes_candidatures(self, etudiant: dict):
++        return self.repository.get_by_etudiant(etudiant["id"])
++
++    def consulter_statut(self, etudiant: dict, candidature_id: int):
++        candidature = self.repository.get_by_id(candidature_id)
++        if candidature is None:
++            raise AppError(404, "Candidature introuvable")
++        if candidature.get("etudiant_id") != etudiant["id"]:
++            raise AppError(403, "Accès refusé à cette candidature")
++        return candidature
+diff --git a/app/services/offre_service.py b/app/services/offre_service.py
+new file mode 100644
+index 0000000..df52355
+--- /dev/null
++++ b/app/services/offre_service.py
+@@ -0,0 +1,17 @@
++from datetime import date
++
++from app.exceptions import AppError
++from app.repositories.offre_repository import OffreRepository
++
++
++class OffreService:
++    def __init__(self):
++        self.repository = OffreRepository()
++
++    def publier_offre(self, auteur: dict, titre, description, entreprise, date_limite):
++        if date_limite < date.today():
++            raise AppError(422, "La date limite est déjà passée")
++        return self.repository.create(titre, description, entreprise, date_limite, auteur["id"])
++
++    def lister_offres_ouvertes(self):
++        return self.repository.get_open(date.today())
+diff --git a/frontend/css/style.css b/frontend/css/style.css
+index b5a8691..185e0ca 100644
+--- a/frontend/css/style.css
++++ b/frontend/css/style.css
+@@ -410,3 +410,80 @@ footer {
+         padding: 15px;
+     }
+ }
++
++/* Connexion (Sprint 2 - US02) */
++.login-overlay {
++    position: fixed;
++    inset: 0;
++    z-index: 100;
++    display: grid;
++    place-items: center;
++    background: rgba(32, 36, 58, 0.55);
++}
++
++.login-overlay.hidden {
++    display: none;
++}
++
++.login-card {
++    width: 360px;
++    max-width: 92vw;
++    background: #fff;
++    border-radius: 14px;
++    padding: 28px;
++    display: flex;
++    flex-direction: column;
++    gap: 8px;
++}
++
++.login-card p {
++    color: #9295a5;
++    font-size: 13px;
++    margin-bottom: 8px;
++}
++
++.login-card label {
++    font-size: 12px;
++    color: #55586d;
++    margin-top: 6px;
++}
++
++.login-card input {
++    border: 1px solid #dedfea;
++    border-radius: 8px;
++    padding: 10px 12px;
++    font-size: 14px;
++}
++
++.login-button {
++    margin-top: 14px;
++    background: #6558d3;
++    color: #fff;
++    border: 0;
++    border-radius: 8px;
++    padding: 11px;
++    font-size: 14px;
++    cursor: pointer;
++}
++
++/* Espace étudiant */
++.login-secondary {
++    background: #fff;
++    color: #6558d3;
++    border: 1px solid #6558d3;
++    border-radius: 8px;
++    padding: 10px;
++    font-size: 14px;
++    cursor: pointer;
++}
++
++.login-link {
++    text-align: center;
++    font-size: 12px;
++    color: #9295a5;
++    margin-top: 6px;
++}
++
++.section-gap {
++    margin-top: 24px;
++}
+diff --git a/frontend/etudiant.html b/frontend/etudiant.html
+new file mode 100644
+index 0000000..52e5b98
+--- /dev/null
++++ b/frontend/etudiant.html
+@@ -0,0 +1,130 @@
++<!DOCTYPE html>
++<html lang="fr">
++<head>
++    <meta charset="UTF-8">
++    <meta name="viewport" content="width=device-width, initial-scale=1.0">
++    <title>Gestion des stages | Espace étudiant</title>
++    <link rel="stylesheet" href="css/style.css">
++</head>
++<body>
++    <div id="login-overlay" class="login-overlay hidden">
++        <form id="login-form" class="login-card">
++            <h2>Espace étudiant</h2>
++            <p>Connectez-vous ou créez un compte pour postuler.</p>
++            <div id="login-error" class="message error hidden"></div>
++            <label for="login-email">E-mail</label>
++            <input id="login-email" type="email" required autocomplete="username">
++            <label for="login-password">Mot de passe (6 caractères minimum)</label>
++            <input id="login-password" type="password" required minlength="6" autocomplete="current-password">
++            <button type="submit" class="login-button">Se connecter</button>
++            <button type="button" id="register-button" class="login-secondary">Créer un compte</button>
++            <a class="login-link" href="index.html">Espace RH →</a>
++        </form>
++    </div>
++
++    <div id="apply-overlay" class="login-overlay hidden">
++        <form id="apply-form" class="login-card">
++            <h2>Postuler</h2>
++            <p id="apply-offre-titre"></p>
++            <div id="apply-error" class="message error hidden"></div>
++            <label for="apply-cv">CV (PDF, 5 Mo maximum)</label>
++            <input id="apply-cv" type="file" accept="application/pdf,.pdf" required>
++            <label for="apply-lettre">Lettre de motivation (5 Mo maximum)</label>
++            <input id="apply-lettre" type="file" required>
++            <button type="submit" class="login-button" id="apply-submit">Envoyer ma candidature</button>
++            <button type="button" id="apply-cancel" class="login-secondary">Annuler</button>
++        </form>
++    </div>
++
++    <aside class="sidebar">
++        <div class="brand">
++            <div class="brand-icon">G</div>
++            <div>
++                <h2>StageFlow</h2>
++                <span>Gestion des stages</span>
++            </div>
++        </div>
++
++        <div class="menu-label">MENU PRINCIPAL</div>
++        <a class="nav-link active" href="#offres"><span>▦</span> Offres de stage</a>
++        <a class="nav-link" href="#candidatures"><span>◷</span> Mes candidatures</a>
++
++        <div class="sidebar-bottom">
++            <div class="profile-avatar">ET</div>
++            <div class="profile-info">
++                <strong id="user-label">Étudiant</strong>
++                <span>Espace étudiant</span>
++            </div>
++        </div>
++    </aside>
++
++    <main class="main-content">
++        <header class="topbar">
++            <div>
++                <span class="breadcrumb">Espace étudiant</span>
++                <h1>Offres et candidatures</h1>
++            </div>
++            <div class="topbar-right">
++                <span class="role-badge">● Espace étudiant</span>
++                <button class="refresh-button" id="logout-button">Déconnexion</button>
++            </div>
++        </header>
++
++        <div id="message" class="message hidden"></div>
++
++        <section class="applications-panel" id="offres">
++            <div class="panel-heading">
++                <div>
++                    <h2>Offres de stage ouvertes</h2>
++                    <p>Seules les offres dont la date limite n'est pas dépassée sont affichées.</p>
++                </div>
++                <button class="refresh-button" id="refresh-offres">↻ Actualiser</button>
++            </div>
++            <div class="table-wrapper">
++                <table>
++                    <thead>
++                        <tr>
++                            <th>TITRE</th>
++                            <th>ENTREPRISE</th>
++                            <th>DATE LIMITE</th>
++                            <th>ACTION</th>
++                        </tr>
++                    </thead>
++                    <tbody id="offres-body">
++                        <tr><td colspan="4" class="loading">Chargement des offres...</td></tr>
++                    </tbody>
++                </table>
++            </div>
++        </section>
++
++        <section class="applications-panel section-gap" id="candidatures">
++            <div class="panel-heading">
++                <div>
++                    <h2>Mes candidatures</h2>
++                    <p>Suivez l'état de chacune de vos candidatures.</p>
++                </div>
++                <button class="refresh-button" id="refresh-candidatures">↻ Actualiser</button>
++            </div>
++            <div class="table-wrapper">
++                <table>
++                    <thead>
++                        <tr>
++                            <th>N°</th>
++                            <th>OFFRE DE STAGE</th>
++                            <th>STATUT</th>
++                        </tr>
++                    </thead>
++                    <tbody id="candidatures-body">
++                        <tr><td colspan="3" class="loading">Chargement...</td></tr>
++                    </tbody>
++                </table>
++            </div>
++        </section>
++
++        <footer>© 2026 StageFlow — Gestion des stages</footer>
++    </main>
++
++    <script src="js/api.js"></script>
++    <script src="js/etudiant.js"></script>
++</body>
++</html>
+diff --git a/frontend/index.html b/frontend/index.html
+index 2579be1..3c8e0ce 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -1,4 +1,4 @@
+-﻿<!DOCTYPE html>
++<!DOCTYPE html>
+ <html lang="fr">
+ <head>
+     <meta charset="UTF-8">
+@@ -7,6 +7,20 @@
+     <link rel="stylesheet" href="css/style.css">
+ </head>
+ <body>
++    <div id="login-overlay" class="login-overlay hidden">
++        <form id="login-form" class="login-card">
++            <h2>Connexion RH</h2>
++            <p>Connectez-vous pour accéder aux candidatures.</p>
++            <div id="login-error" class="message error hidden"></div>
++            <label for="login-email">E-mail</label>
++            <input id="login-email" type="email" required autocomplete="username">
++            <label for="login-password">Mot de passe</label>
++            <input id="login-password" type="password" required autocomplete="current-password">
++            <button type="submit" class="login-button">Se connecter</button>
++            <a class="login-link" href="etudiant.html">Espace étudiant →</a>
++        </form>
++    </div>
++
+     <aside class="sidebar">
+         <div class="brand">
+             <div class="brand-icon">G</div>
+@@ -38,6 +52,7 @@
+             </div>
+             <div class="topbar-right">
+                 <span class="role-badge">● Espace RH</span>
++                <button class="refresh-button" id="logout-button">Déconnexion</button>
+                 <div class="top-avatar">RH</div>
+             </div>
+         </header>
+diff --git a/frontend/js/api.js b/frontend/js/api.js
+index 05f6a5c..82e3def 100644
+--- a/frontend/js/api.js
++++ b/frontend/js/api.js
+@@ -1,10 +1,19 @@
+-﻿const API_BASE_URL = "http://127.0.0.1:8000";
++const API_BASE_URL = "http://127.0.0.1:8000";
++
++function getToken() {
++    return localStorage.getItem("token");
++}
+ 
+ async function apiRequest(endpoint, options = {}) {
++    const token = getToken();
++    const isFormData = options.body instanceof FormData;
++
+     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+         ...options,
+         headers: {
+-            "Content-Type": "application/json",
++            // Pour un envoi de fichiers, le navigateur fixe lui-même le Content-Type (boundary)
++            ...(isFormData ? {} : { "Content-Type": "application/json" }),
++            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+             ...options.headers
+         }
+     });
+@@ -12,13 +21,42 @@ async function apiRequest(endpoint, options = {}) {
+     const data = await response.json().catch(() => ({}));
+ 
+     if (!response.ok) {
+-        throw new Error(data.detail || "Une erreur est survenue.");
++        const error = new Error(
++            typeof data.detail === "string" ? data.detail : "Une erreur est survenue."
++        );
++        error.status = response.status;
++        throw error;
+     }
+ 
+     return data;
+ }
+ 
++async function login(email, password) {
++    const data = await apiRequest("/auth/login", {
++        method: "POST",
++        body: JSON.stringify({ email, password })
++    });
++    localStorage.setItem("token", data.access_token);
++    return data;
++}
++
++function register(email, password) {
++    return apiRequest("/auth/register", {
++        method: "POST",
++        body: JSON.stringify({ email, password })
++    });
++}
++
++function logout() {
++    localStorage.removeItem("token");
++}
++
++const offreApi = {
++    getAll: () => apiRequest("/offres")
++};
++
+ const candidatureApi = {
++    // Espace RH
+     getAll: () => apiRequest("/candidatures"),
+     getById: (id) => apiRequest(`/candidatures/${id}`),
+     accept: (id) => apiRequest(`/candidatures/${id}/accepter`, {
+@@ -26,5 +64,14 @@ const candidatureApi = {
+     }),
+     reject: (id) => apiRequest(`/candidatures/${id}/refuser`, {
+         method: "POST"
+-    })
++    }),
++    // Espace étudiant
++    mine: () => apiRequest("/candidatures/me"),
++    apply: (offreId, cv, lettre) => {
++        const form = new FormData();
++        form.append("offre_id", offreId);
++        form.append("cv", cv);
++        form.append("lettre", lettre);
++        return apiRequest("/candidatures", { method: "POST", body: form });
++    }
+ };
+diff --git a/frontend/js/app.js b/frontend/js/app.js
+index a56396a..fb19606 100644
+--- a/frontend/js/app.js
++++ b/frontend/js/app.js
+@@ -1,4 +1,4 @@
+-﻿const applicationsBody = document.getElementById("applications-body");
++const applicationsBody = document.getElementById("applications-body");
+ const messageBox = document.getElementById("message");
+ 
+ function showMessage(text, type = "success") {
+@@ -96,12 +96,58 @@ async function loadApplications() {
+         const applications = await candidatureApi.getAll();
+         renderApplications(applications);
+     } catch (error) {
++        if (handleAuthError(error)) return;
+         applicationsBody.innerHTML =
+             '<tr><td colspan="4" class="empty">Impossible de charger les candidatures.</td></tr>';
+         showMessage(error.message, "error");
+     }
+ }
+ 
++// --- Authentification (US02) ---
++const loginOverlay = document.getElementById("login-overlay");
++const loginError = document.getElementById("login-error");
++
++function showLogin(text = "") {
++    loginError.textContent = text;
++    loginError.classList.toggle("hidden", !text);
++    loginOverlay.classList.remove("hidden");
++}
++
++// 401 : session expirée -> reconnexion ; 403 : compte sans droits RH
++function handleAuthError(error) {
++    if (error.status === 401) {
++        logout();
++        showLogin("Veuillez vous connecter.");
++        return true;
++    }
++    if (error.status === 403) {
++        logout();
++        showLogin("Ce compte n'a pas accès à l'espace RH.");
++        return true;
++    }
++    return false;
++}
++
++document.getElementById("login-form").addEventListener("submit", async event => {
++    event.preventDefault();
++    try {
++        await login(
++            document.getElementById("login-email").value,
++            document.getElementById("login-password").value
++        );
++        loginOverlay.classList.add("hidden");
++        document.getElementById("login-password").value = "";
++        await loadApplications();
++    } catch (error) {
++        showLogin(error.message);
++    }
++});
++
++document.getElementById("logout-button").addEventListener("click", () => {
++    logout();
++    showLogin();
++});
++
+ async function handleAction(action, id) {
+     try {
+         if (action === "consult") {
+@@ -125,6 +171,7 @@ async function handleAction(action, id) {
+             await loadApplications();
+         }
+     } catch (error) {
++        if (handleAuthError(error)) return;
+         showMessage(error.message, "error");
+         await loadApplications();
+     }
+@@ -140,4 +187,8 @@ applicationsBody.addEventListener("click", event => {
+ document.getElementById("refresh-button")
+     .addEventListener("click", loadApplications);
+ 
+-loadApplications();
++if (getToken()) {
++    loadApplications();
++} else {
++    showLogin();
++}
+diff --git a/frontend/js/etudiant.js b/frontend/js/etudiant.js
+new file mode 100644
+index 0000000..7f2c82e
+--- /dev/null
++++ b/frontend/js/etudiant.js
+@@ -0,0 +1,214 @@
++const offresBody = document.getElementById("offres-body");
++const candidaturesBody = document.getElementById("candidatures-body");
++const messageBox = document.getElementById("message");
++const loginOverlay = document.getElementById("login-overlay");
++const applyOverlay = document.getElementById("apply-overlay");
++
++let offresCache = [];
++let offreEnCours = null;
++
++function escapeHtml(value) {
++    return String(value).replace(/[&<>"']/g, character => ({
++        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
++    })[character]);
++}
++
++function showMessage(text, type = "success") {
++    messageBox.textContent = text;
++    messageBox.className = `message ${type}`;
++    window.setTimeout(() => { messageBox.className = "message hidden"; }, 5000);
++}
++
++function showError(box, text) {
++    box.textContent = text;
++    box.classList.toggle("hidden", !text);
++}
++
++function statusClass(status) {
++    return {
++        "Déposée": "status-deposee",
++        "En cours": "status-en-cours",
++        "Acceptée": "status-acceptee",
++        "Refusée": "status-refusee"
++    }[status] || "";
++}
++
++function formatDate(isoDate) {
++    const [y, m, d] = isoDate.split("-");
++    return `${d}/${m}/${y}`;
++}
++
++// ---------------- Authentification ----------------
++function showLogin(text = "") {
++    showError(document.getElementById("login-error"), text);
++    loginOverlay.classList.remove("hidden");
++}
++
++// 401 : session expirée ; 403 : compte sans droits étudiant (ex. compte RH)
++function handleAuthError(error) {
++    if (error.status === 401) {
++        logout();
++        showLogin("Veuillez vous connecter.");
++        return true;
++    }
++    if (error.status === 403) {
++        logout();
++        showLogin("Ce compte n'a pas accès à l'espace étudiant.");
++        return true;
++    }
++    return false;
++}
++
++async function connecter(email, password) {
++    await login(email, password);
++    loginOverlay.classList.add("hidden");
++    document.getElementById("login-password").value = "";
++    document.getElementById("user-label").textContent = email;
++    await chargerTout();
++}
++
++document.getElementById("login-form").addEventListener("submit", async event => {
++    event.preventDefault();
++    const email = document.getElementById("login-email").value;
++    const password = document.getElementById("login-password").value;
++    try {
++        await connecter(email, password);
++    } catch (error) {
++        showLogin(error.message);
++    }
++});
++
++document.getElementById("register-button").addEventListener("click", async () => {
++    const email = document.getElementById("login-email").value;
++    const password = document.getElementById("login-password").value;
++    if (!email || password.length < 6) {
++        showLogin("Renseignez un e-mail et un mot de passe de 6 caractères minimum.");
++        return;
++    }
++    try {
++        await register(email, password);
++        await connecter(email, password);
++        showMessage("Compte créé, bienvenue !");
++    } catch (error) {
++        showLogin(error.message);
++    }
++});
++
++document.getElementById("logout-button").addEventListener("click", () => {
++    logout();
++    offresBody.innerHTML = "";
++    candidaturesBody.innerHTML = "";
++    showLogin();
++});
++
++// ---------------- Offres (US04) ----------------
++function renderOffres() {
++    if (offresCache.length === 0) {
++        offresBody.innerHTML =
++            '<tr><td colspan="4" class="empty">Aucune offre ouverte pour le moment.</td></tr>';
++        return;
++    }
++
++    offresBody.innerHTML = offresCache.map(offre => {
++        const dejaPostule = offre.dejaPostule;
++        return `
++            <tr>
++                <td>
++                    <span class="student-name">${escapeHtml(offre.titre)}</span>
++                    <span class="student-id">${escapeHtml(offre.description)}</span>
++                </td>
++                <td>${escapeHtml(offre.entreprise)}</td>
++                <td>${formatDate(offre.date_limite)}</td>
++                <td>
++                    <button class="action-button accept-button"
++                        data-offre="${offre.id}" ${dejaPostule ? "disabled" : ""}>
++                        ${dejaPostule ? "Déjà postulé" : "Postuler"}
++                    </button>
++                </td>
++            </tr>`;
++    }).join("");
++}
++
++// ---------------- Mes candidatures (US10) ----------------
++function renderCandidatures(candidatures) {
++    if (candidatures.length === 0) {
++        candidaturesBody.innerHTML =
++            '<tr><td colspan="3" class="empty">Vous n\'avez pas encore postulé.</td></tr>';
++        return;
++    }
++
++    candidaturesBody.innerHTML = candidatures.map(c => `
++        <tr>
++            <td>#${c.id}</td>
++            <td>${escapeHtml(c.offre)}</td>
++            <td>
++                <span class="status ${statusClass(c.statut)}">${escapeHtml(c.statut)}</span>
++            </td>
++        </tr>`).join("");
++}
++
++async function chargerTout() {
++    try {
++        const [offres, candidatures] = await Promise.all([offreApi.getAll(), candidatureApi.mine()]);
++        const dejaPostule = new Set(candidatures.map(c => c.offre_id));
++        offresCache = offres.map(o => ({ ...o, dejaPostule: dejaPostule.has(o.id) }));
++        renderOffres();
++        renderCandidatures(candidatures);
++    } catch (error) {
++        if (handleAuthError(error)) return;
++        showMessage(error.message, "error");
++    }
++}
++
++document.getElementById("refresh-offres").addEventListener("click", chargerTout);
++document.getElementById("refresh-candidatures").addEventListener("click", chargerTout);
++
++// ---------------- Dépôt d'une candidature (US05) ----------------
++offresBody.addEventListener("click", event => {
++    const button = event.target.closest("button[data-offre]");
++    if (!button || button.disabled) return;
++
++    offreEnCours = offresCache.find(o => o.id === Number(button.dataset.offre));
++    document.getElementById("apply-offre-titre").textContent =
++        `${offreEnCours.titre} — ${offreEnCours.entreprise}`;
++    document.getElementById("apply-form").reset();
++    showError(document.getElementById("apply-error"), "");
++    applyOverlay.classList.remove("hidden");
++});
++
++document.getElementById("apply-cancel").addEventListener("click", () => {
++    applyOverlay.classList.add("hidden");
++});
++
++document.getElementById("apply-form").addEventListener("submit", async event => {
++    event.preventDefault();
++    const submit = document.getElementById("apply-submit");
++    const errorBox = document.getElementById("apply-error");
++    const cv = document.getElementById("apply-cv").files[0];
++    const lettre = document.getElementById("apply-lettre").files[0];
++
++    submit.disabled = true;
++    try {
++        await candidatureApi.apply(offreEnCours.id, cv, lettre);
++        applyOverlay.classList.add("hidden");
++        showMessage("Votre candidature a bien été déposée.");
++        await chargerTout();
++    } catch (error) {
++        if (error.status === 401 || error.status === 403) {
++            applyOverlay.classList.add("hidden");
++            handleAuthError(error);
++        } else {
++            showError(errorBox, error.message);
++        }
++    } finally {
++        submit.disabled = false;
++    }
++});
++
++// ---------------- Démarrage ----------------
++if (getToken()) {
++    document.getElementById("user-label").textContent = "Mon compte";
++    chargerTout();
++} else {
++    showLogin();
++}
+diff --git a/requirements.txt b/requirements.txt
+index 0a51de4..bd6ef8f 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,6 +1,7 @@
+-﻿fastapi
++fastapi
+ uvicorn
+ pytest
+ httpx
+ 
+ python-dotenv
++python-multipart
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..eb4a9ae
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,5 @@
++import os
++import tempfile
++
++# Base SQLite jetable pour les tests : doit être définie AVANT l'import de l'application
++os.environ["DATABASE_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
+diff --git a/tests/helpers.py b/tests/helpers.py
+new file mode 100644
+index 0000000..04a56c7
+--- /dev/null
++++ b/tests/helpers.py
+@@ -0,0 +1,48 @@
++import uuid
++from datetime import date, timedelta
++
++from app.dependencies import auth_service, offre_service
++
++PDF = b"%PDF-1.4 contenu de test"
++
++
++def auth_headers(client, email: str, role: str, password: str = "secret123") -> dict:
++    """Crée le compte s'il n'existe pas, puis retourne l'en-tête Authorization."""
++    if auth_service.repository.get_by_email(email) is None:
++        auth_service.create_user(email, password, role)
++    token = client.post("/auth/login", json={"email": email, "password": password}).json()["access_token"]
++    return {"Authorization": f"Bearer {token}"}
++
++
++def nouvel_etudiant(client) -> dict:
++    return auth_headers(client, f"etu-{uuid.uuid4().hex[:8]}@stages.tn", "ETUDIANT")
++
++
++def publier_offre(client, rh_headers: dict, jours: int = 10, **champs) -> dict:
++    body = {
++        "titre": "Stage web",
++        "description": "Développement web",
++        "entreprise": "ACME",
++        "date_limite": (date.today() + timedelta(days=jours)).isoformat(),
++        **champs,
++    }
++    return client.post("/offres", json=body, headers=rh_headers).json()
++
++
++def offre_expiree() -> dict:
++    """Insère directement une offre dont la date limite est dépassée."""
++    return offre_service.repository.create(
++        "Ancienne offre", "d", "ACME", date.today() - timedelta(days=1), auteur_id=0
++    )
++
++
++def postuler(client, headers: dict, offre_id: int, cv: bytes = PDF, lettre: bytes = b"lettre"):
++    return client.post(
++        "/candidatures",
++        headers=headers,
++        data={"offre_id": offre_id},
++        files={
++            "cv": ("cv.pdf", cv, "application/pdf"),
++            "lettre": ("lettre.pdf", lettre, "application/pdf"),
++        },
++    )
+diff --git a/tests/test_auth.py b/tests/test_auth.py
+new file mode 100644
+index 0000000..d638824
+--- /dev/null
++++ b/tests/test_auth.py
+@@ -0,0 +1,73 @@
++"""US02 — Authentification et droits par rôle."""
++from fastapi.testclient import TestClient
++
++from app.main import app
++from tests.helpers import auth_headers, nouvel_etudiant, postuler, publier_offre
++
++client = TestClient(app)
++RH = auth_headers(client, "rh.auth@stages.tn", "RH")
++
++
++def test_register_cree_un_compte_etudiant():
++    r = client.post("/auth/register", json={"email": "nouveau@stages.tn", "password": "secret123"})
++    assert r.status_code == 201
++    assert r.json()["role"] == "ETUDIANT"
++    assert "password" not in r.json() and "password_hash" not in r.json()
++
++
++def test_register_email_deja_utilise():
++    body = {"email": "doublon@stages.tn", "password": "secret123"}
++    client.post("/auth/register", json=body)
++    assert client.post("/auth/register", json=body).status_code == 409
++
++
++def test_login_valide_retourne_un_jeton():
++    client.post("/auth/register", json={"email": "login@stages.tn", "password": "secret123"})
++    r = client.post("/auth/login", json={"email": "login@stages.tn", "password": "secret123"})
++    assert r.status_code == 200
++    assert r.json()["access_token"]
++
++
++def test_login_mauvais_mot_de_passe():
++    client.post("/auth/register", json={"email": "mdp@stages.tn", "password": "secret123"})
++    r = client.post("/auth/login", json={"email": "mdp@stages.tn", "password": "faux"})
++    assert r.status_code == 401
++
++
++def test_login_utilisateur_inconnu():
++    r = client.post("/auth/login", json={"email": "inconnu@stages.tn", "password": "x"})
++    assert r.status_code == 401
++
++
++def test_acces_sans_connexion_401():
++    assert client.get("/offres").status_code == 401
++    assert client.get("/candidatures").status_code == 401
++    assert client.post("/candidatures/4/accepter").status_code == 401
++
++
++def test_jeton_invalide_401():
++    r = client.get("/offres", headers={"Authorization": "Bearer n-importe-quoi"})
++    assert r.status_code == 401
++
++
++def test_etudiant_ne_peut_pas_accepter_ni_refuser_403():
++    etu = nouvel_etudiant(client)
++    assert client.post("/candidatures/1/accepter", headers=etu).status_code == 403
++    assert client.post("/candidatures/1/refuser", headers=etu).status_code == 403
++
++
++def test_etudiant_ne_peut_pas_lister_les_candidatures_rh_403():
++    etu = nouvel_etudiant(client)
++    assert client.get("/candidatures", headers=etu).status_code == 403
++
++
++def test_etudiant_ne_peut_pas_publier_une_offre_403():
++    etu = nouvel_etudiant(client)
++    r = client.post("/offres", headers=etu, json={
++        "titre": "t", "description": "d", "entreprise": "e", "date_limite": "2099-01-01"})
++    assert r.status_code == 403
++
++
++def test_rh_ne_peut_pas_postuler_403():
++    offre = publier_offre(client, RH)
++    assert postuler(client, RH, offre["id"]).status_code == 403
+diff --git a/tests/test_candidatures_etudiant.py b/tests/test_candidatures_etudiant.py
+new file mode 100644
+index 0000000..8e229a1
+--- /dev/null
++++ b/tests/test_candidatures_etudiant.py
+@@ -0,0 +1,131 @@
++"""US05 (dépôt d'une candidature) et US10 (suivi de l'état)."""
++from fastapi.testclient import TestClient
++
++from app.main import app
++from app.services.candidature_service import MAX_FILE_SIZE
++from tests.helpers import (PDF, auth_headers, nouvel_etudiant, offre_expiree,
++                           postuler, publier_offre)
++
++client = TestClient(app)
++RH = auth_headers(client, "rh.cand@stages.tn", "RH")
++
++
++# --- US05 ---------------------------------------------------------------
++def test_depot_valide_statut_initial_deposee():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    r = postuler(client, etu, offre["id"])
++    assert r.status_code == 201
++    assert r.json()["statut"] == "Déposée"
++    assert r.json()["offre_id"] == offre["id"]
++
++
++def test_reponse_ne_contient_pas_le_contenu_des_fichiers():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    corps = postuler(client, etu, offre["id"]).json()
++    assert corps["cv"] == "cv.pdf"
++    assert "cv_contenu" not in corps
++
++
++def test_cv_non_pdf_refuse():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    assert postuler(client, etu, offre["id"], cv=b"simple texte").status_code == 415
++
++
++def test_cv_trop_gros_refuse():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    gros = b"%PDF" + b"0" * MAX_FILE_SIZE
++    assert postuler(client, etu, offre["id"], cv=gros).status_code == 413
++
++
++def test_cv_de_5_mo_exactement_accepte():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    limite = b"%PDF" + b"0" * (MAX_FILE_SIZE - 4)
++    assert postuler(client, etu, offre["id"], cv=limite).status_code == 201
++
++
++def test_lettre_trop_grosse_refusee():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    r = postuler(client, etu, offre["id"], lettre=b"0" * (MAX_FILE_SIZE + 1))
++    assert r.status_code == 413
++
++
++def test_lettre_obligatoire():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    r = client.post("/candidatures", headers=etu, data={"offre_id": offre["id"]},
++                    files={"cv": ("cv.pdf", PDF, "application/pdf")})
++    assert r.status_code == 422
++
++
++def test_une_seule_candidature_par_offre():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    assert postuler(client, etu, offre["id"]).status_code == 201
++    assert postuler(client, etu, offre["id"]).status_code == 409
++
++
++def test_candidatures_a_deux_offres_differentes_possibles():
++    etu = nouvel_etudiant(client)
++    o1, o2 = publier_offre(client, RH), publier_offre(client, RH, titre="Autre")
++    assert postuler(client, etu, o1["id"]).status_code == 201
++    assert postuler(client, etu, o2["id"]).status_code == 201
++
++
++def test_deux_etudiants_sur_la_meme_offre():
++    e1, e2, offre = nouvel_etudiant(client), nouvel_etudiant(client), publier_offre(client, RH)
++    assert postuler(client, e1, offre["id"]).status_code == 201
++    assert postuler(client, e2, offre["id"]).status_code == 201
++
++
++def test_offre_inconnue_404():
++    assert postuler(client, nouvel_etudiant(client), 99999).status_code == 404
++
++
++def test_offre_expiree_refusee():
++    r = postuler(client, nouvel_etudiant(client), offre_expiree()["id"])
++    assert r.status_code == 422
++
++
++def test_depot_sans_connexion_401():
++    assert client.post("/candidatures", data={"offre_id": 1}).status_code == 401
++
++
++# --- US10 ---------------------------------------------------------------
++def test_statut_suit_l_etat_reel_de_la_candidature():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    cid = postuler(client, etu, offre["id"]).json()["id"]
++    url = f"/candidatures/{cid}/statut"
++
++    assert client.get(url, headers=etu).json()["statut"] == "Déposée"
++    client.get(f"/candidatures/{cid}", headers=RH)  # la RH consulte
++    assert client.get(url, headers=etu).json()["statut"] == "En cours"
++    client.post(f"/candidatures/{cid}/accepter", headers=RH)
++    assert client.get(url, headers=etu).json()["statut"] == "Acceptée"
++
++
++def test_statut_refusee():
++    etu, offre = nouvel_etudiant(client), publier_offre(client, RH)
++    cid = postuler(client, etu, offre["id"]).json()["id"]
++    client.get(f"/candidatures/{cid}", headers=RH)
++    client.post(f"/candidatures/{cid}/refuser", headers=RH)
++    assert client.get(f"/candidatures/{cid}/statut", headers=etu).json()["statut"] == "Refusée"
++
++
++def test_etudiant_ne_voit_que_ses_candidatures():
++    e1, e2, offre = nouvel_etudiant(client), nouvel_etudiant(client), publier_offre(client, RH)
++    mienne = postuler(client, e1, offre["id"]).json()
++    autre = postuler(client, e2, offre["id"]).json()
++
++    ids = [c["id"] for c in client.get("/candidatures/me", headers=e1).json()]
++    assert ids == [mienne["id"]]
++    assert client.get(f"/candidatures/{autre['id']}/statut", headers=e1).status_code == 403
++
++
++def test_statut_candidature_inconnue_404():
++    assert client.get("/candidatures/99999/statut", headers=nouvel_etudiant(client)).status_code == 404
++
++
++def test_statut_sans_connexion_401():
++    assert client.get("/candidatures/1/statut").status_code == 401
++
++
++def test_rh_ne_peut_pas_utiliser_les_routes_de_suivi_etudiant():
++    assert client.get("/candidatures/me", headers=RH).status_code == 403
+diff --git a/tests/test_main.py b/tests/test_main.py
+index 18c1b64..5abeaf6 100644
+--- a/tests/test_main.py
++++ b/tests/test_main.py
+@@ -1,11 +1,14 @@
+-﻿from fastapi.testclient import TestClient
++from fastapi.testclient import TestClient
+ 
+ from app.main import app
+ from app.services.health_service import HealthService
+ from app.repositories.health_repository import HealthRepository
+ from app.routes.candidatures import candidature_service
++from tests.helpers import auth_headers
+ 
+ client = TestClient(app)
++# Sprint 2 (US02) : les routes RH exigent désormais un jeton
++client.headers.update(auth_headers(client, "rh.main@stages.tn", "RH"))
+ 
+ 
+ def test_home():
+diff --git a/tests/test_offres.py b/tests/test_offres.py
+new file mode 100644
+index 0000000..bdca1bb
+--- /dev/null
++++ b/tests/test_offres.py
+@@ -0,0 +1,65 @@
++"""US03 (publication d'une offre) et US04 (consultation de la liste)."""
++from datetime import date
++
++from fastapi.testclient import TestClient
++
++from app.main import app
++from tests.helpers import auth_headers, nouvel_etudiant, offre_expiree, publier_offre
++
++client = TestClient(app)
++RH = auth_headers(client, "rh.offres@stages.tn", "RH")
++
++COMPLET = {"titre": "t", "description": "d", "entreprise": "e", "date_limite": "2099-12-31"}
++
++
++# --- US03 ---------------------------------------------------------------
++def test_publication_valide():
++    r = client.post("/offres", headers=RH, json={**COMPLET, "titre": "Stage web"})
++    assert r.status_code == 201
++    assert r.json()["titre"] == "Stage web"
++
++
++def test_champs_obligatoires():
++    for champ in ("titre", "description", "entreprise", "date_limite"):
++        body = {k: v for k, v in COMPLET.items() if k != champ}
++        assert client.post("/offres", headers=RH, json=body).status_code == 422, champ
++
++
++def test_champ_vide_refuse():
++    assert client.post("/offres", headers=RH, json={**COMPLET, "titre": "   "}).status_code == 422
++
++
++def test_date_limite_passee_refusee():
++    r = client.post("/offres", headers=RH, json={**COMPLET, "date_limite": "2000-01-01"})
++    assert r.status_code == 422
++
++
++def test_date_limite_aujourd_hui_acceptee():
++    r = client.post("/offres", headers=RH, json={**COMPLET, "date_limite": date.today().isoformat()})
++    assert r.status_code == 201
++
++
++def test_offre_publiee_apparait_dans_la_liste():
++    etu = nouvel_etudiant(client)
++    offre = publier_offre(client, RH, titre="Visible")
++    ids = [o["id"] for o in client.get("/offres", headers=etu).json()]
++    assert offre["id"] in ids
++
++
++# --- US04 ---------------------------------------------------------------
++def test_liste_affiche_titre_entreprise_date_limite():
++    etu = nouvel_etudiant(client)
++    offre = publier_offre(client, RH, titre="Stage data", entreprise="Orange")
++    trouvee = next(o for o in client.get("/offres", headers=etu).json() if o["id"] == offre["id"])
++    assert trouvee["titre"] == "Stage data"
++    assert trouvee["entreprise"] == "Orange"
++    assert trouvee["date_limite"]
++
++
++def test_offres_expirees_exclues_de_la_liste():
++    etu = nouvel_etudiant(client)
++    expiree = offre_expiree()
++    ouverte = publier_offre(client, RH)
++    ids = [o["id"] for o in client.get("/offres", headers=etu).json()]
++    assert ouverte["id"] in ids
++    assert expiree["id"] not in ids
+diff --git a/tests/test_persistance.py b/tests/test_persistance.py
+new file mode 100644
+index 0000000..61a5155
+--- /dev/null
++++ b/tests/test_persistance.py
+@@ -0,0 +1,51 @@
++"""Les données doivent survivre à un redémarrage (nouvelles instances = nouveau démarrage)."""
++from datetime import date, timedelta
++
++from app.repositories.candidature_repository import CandidatureRepository
++from app.repositories.offre_repository import OffreRepository
++from app.repositories.user_repository import UserRepository
++from app.services.auth_service import AuthService
++
++
++def test_utilisateur_persiste_apres_redemarrage():
++    AuthService().create_user("persist@stages.tn", "secret123", "ETUDIANT")
++    user = UserRepository().get_by_email("persist@stages.tn")  # "redémarrage"
++    assert user is not None and user["role"] == "ETUDIANT"
++    assert AuthService().login("persist@stages.tn", "secret123")
++
++
++def test_offre_persiste_apres_redemarrage():
++    limite = date.today() + timedelta(days=5)
++    cree = OffreRepository().create("Stage persistant", "d", "ACME", limite, 1)
++    relue = OffreRepository().get_by_id(cree["id"])
++    assert relue["titre"] == "Stage persistant"
++    assert relue["date_limite"] == limite
++
++
++def test_candidature_et_fichiers_persistent_apres_redemarrage():
++    repo = CandidatureRepository()
++    etudiant = {"id": 77, "email": "p@stages.tn"}
++    offre = {"id": 88, "titre": "Stage P"}
++    cree = repo.create(etudiant, offre, "cv.pdf", b"%PDF-contenu", "l.txt", b"lettre")
++
++    relue = CandidatureRepository().get_by_id(cree["id"])
++    assert relue["statut"] == "Déposée" and relue["offre_id"] == 88
++    from app.database import fetch_one
++    fichiers = fetch_one("SELECT * FROM fichiers WHERE candidature_id = ?", (cree["id"],))
++    assert fichiers["cv"] == b"%PDF-contenu"
++
++
++def test_donnees_de_demo_inserees_une_seule_fois():
++    avant = len(CandidatureRepository().get_all())
++    apres = len(CandidatureRepository().get_all())  # nouvelle instance
++    assert avant == apres
++    assert [c["etudiant"] for c in CandidatureRepository().get_all()[:5]] == [
++        f"Etudiant {i}" for i in range(1, 6)]
++
++
++def test_compte_rh_du_env_non_duplique_au_redemarrage(monkeypatch):
++    monkeypatch.setenv("RH_EMAIL", "rh.env@stages.tn")
++    monkeypatch.setenv("RH_PASSWORD", "secret123")
++    AuthService()
++    AuthService()  # second démarrage : ne doit pas lever de 409
++    assert UserRepository().get_by_email("rh.env@stages.tn")["role"] == "RH"

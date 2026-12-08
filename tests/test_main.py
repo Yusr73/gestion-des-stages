@@ -1,11 +1,14 @@
-﻿from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services.health_service import HealthService
 from app.repositories.health_repository import HealthRepository
 from app.routes.candidatures import candidature_service
+from tests.helpers import auth_headers
 
 client = TestClient(app)
+# Sprint 2 (US02) : les routes RH exigent désormais un jeton
+client.headers.update(auth_headers(client, "rh.main@stages.tn", "RH"))
 
 
 def test_home():

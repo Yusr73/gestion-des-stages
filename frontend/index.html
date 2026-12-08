@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="fr">
 <head>
     <meta charset="UTF-8">
@@ -7,6 +7,20 @@
     <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
+    <div id="login-overlay" class="login-overlay hidden">
+        <form id="login-form" class="login-card">
+            <h2>Connexion RH</h2>
+            <p>Connectez-vous pour accéder aux candidatures.</p>
+            <div id="login-error" class="message error hidden"></div>
+            <label for="login-email">E-mail</label>
+            <input id="login-email" type="email" required autocomplete="username">
+            <label for="login-password">Mot de passe</label>
+            <input id="login-password" type="password" required autocomplete="current-password">
+            <button type="submit" class="login-button">Se connecter</button>
+            <a class="login-link" href="etudiant.html">Espace étudiant →</a>
+        </form>
+    </div>
+
     <aside class="sidebar">
         <div class="brand">
             <div class="brand-icon">G</div>
@@ -38,6 +52,7 @@
             </div>
             <div class="topbar-right">
                 <span class="role-badge">● Espace RH</span>
+                <button class="refresh-button" id="logout-button">Déconnexion</button>
                 <div class="top-avatar">RH</div>
             </div>
         </header>
