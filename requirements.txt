@@ -4,3 +4,4 @@ pytest
 httpx
 
 python-dotenv
+python-multipart
