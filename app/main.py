@@ -1,7 +1,11 @@
-﻿from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from app.exceptions import AppError
 from app.routes.general import router as general_router
+from app.routes.auth import router as auth_router
+from app.routes.offres import router as offres_router
 from app.routes.candidatures import router as candidatures_router
 
 app = FastAPI(
@@ -23,4 +27,11 @@ app.add_middleware(
 )
 
 app.include_router(general_router)
+app.include_router(auth_router)
+app.include_router(offres_router)
 app.include_router(candidatures_router)
+
+
+@app.exception_handler(AppError)
+async def app_error_handler(request: Request, exc: AppError):
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})

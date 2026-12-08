@@ -1,4 +1,4 @@
-﻿const applicationsBody = document.getElementById("applications-body");
+const applicationsBody = document.getElementById("applications-body");
 const messageBox = document.getElementById("message");
 
 function showMessage(text, type = "success") {
@@ -96,11 +96,57 @@ async function loadApplications() {
         const applications = await candidatureApi.getAll();
         renderApplications(applications);
     } catch (error) {
+        if (handleAuthError(error)) return;
         applicationsBody.innerHTML =
             '<tr><td colspan="4" class="empty">Impossible de charger les candidatures.</td></tr>';
         showMessage(error.message, "error");
     }
 }
+
+// --- Authentification (US02) ---
+const loginOverlay = document.getElementById("login-overlay");
+const loginError = document.getElementById("login-error");
+
+function showLogin(text = "") {
+    loginError.textContent = text;
+    loginError.classList.toggle("hidden", !text);
+    loginOverlay.classList.remove("hidden");
+}
+
+// 401 : session expirée -> reconnexion ; 403 : compte sans droits RH
+function handleAuthError(error) {
+    if (error.status === 401) {
+        logout();
+        showLogin("Veuillez vous connecter.");
+        return true;
+    }
+    if (error.status === 403) {
+        logout();
+        showLogin("Ce compte n'a pas accès à l'espace RH.");
+        return true;
+    }
+    return false;
+}
+
+document.getElementById("login-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    try {
+        await login(
+            document.getElementById("login-email").value,
+            document.getElementById("login-password").value
+        );
+        loginOverlay.classList.add("hidden");
+        document.getElementById("login-password").value = "";
+        await loadApplications();
+    } catch (error) {
+        showLogin(error.message);
+    }
+});
+
+document.getElementById("logout-button").addEventListener("click", () => {
+    logout();
+    showLogin();
+});
 
 async function handleAction(action, id) {
     try {
@@ -125,6 +171,7 @@ async function handleAction(action, id) {
             await loadApplications();
         }
     } catch (error) {
+        if (handleAuthError(error)) return;
         showMessage(error.message, "error");
         await loadApplications();
     }
@@ -140,4 +187,8 @@ applicationsBody.addEventListener("click", event => {
 document.getElementById("refresh-button")
     .addEventListener("click", loadApplications);
 
-loadApplications();
+if (getToken()) {
+    loadApplications();
+} else {
+    showLogin();
+}
